@@ -44,22 +44,76 @@ Conditions:
     - !Ref DomainApexRedirect
     - 'Yes'
 Resources:
-  ContactUsSNSTopic:
-    Type: AWS::SNS::Topic
+  ContactUsEmailIdentity:
+    Type: AWS::SES::EmailIdentity
     Properties:
-      DisplayName:
-        Fn::Join:
-          - ''
-          - - Ref: AWS::StackName
-            - ' Topic'
-      Subscription:
-        - Endpoint: !Ref ToEmailAddress
-          Protocol: email
-      TopicName:
-        Fn::Join:
-          - ''
-          - - Ref: AWS::StackName
-            - '-topic'
+      EmailIdentity: !Ref DomainName
+      DkimSigningAttributes:
+        NextSigningKeyLength: RSA_2048_BIT
+  ContactUsEmailDkimRecords:
+    Type: AWS::Route53::RecordSetGroup
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      RecordSets:
+        - Name: !GetAtt ContactUsEmailIdentity.DkimDNSTokenName1
+          Type: CNAME
+          TTL: '1800'
+          ResourceRecords:
+            - !GetAtt ContactUsEmailIdentity.DkimDNSTokenValue1
+        - Name: !GetAtt ContactUsEmailIdentity.DkimDNSTokenName2
+          Type: CNAME
+          TTL: '1800'
+          ResourceRecords:
+            - !GetAtt ContactUsEmailIdentity.DkimDNSTokenValue2
+        - Name: !GetAtt ContactUsEmailIdentity.DkimDNSTokenName3
+          Type: CNAME
+          TTL: '1800'
+          ResourceRecords:
+            - !GetAtt ContactUsEmailIdentity.DkimDNSTokenValue3
+  ContactUsAttachmentBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      CorsConfiguration:
+        CorsRules:
+          - AllowedMethods:
+              - POST
+            AllowedOrigins:
+              - !Sub https://${HostName}.${DomainName}
+            AllowedHeaders:
+              - '*'
+            MaxAge: 3000
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireAbandonedUploads
+            Status: Enabled
+            Prefix: pending/
+            ExpirationInDays: 1
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+  ContactUsAttachmentBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ContactUsAttachmentBucket
+      PolicyDocument:
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !Sub ${ContactUsAttachmentBucket.Arn}/*
+              - !GetAtt ContactUsAttachmentBucket.Arn
+            Condition:
+              Bool:
+                AWS:SecureTransport: false
   ContactUsFunctionApi:
     Type: AWS::Serverless::Api
     Properties:
@@ -73,10 +127,20 @@ Resources:
       Handler: index.handler
       CodeUri: src/contactUsFormProcessor
       Runtime: nodejs24.x
-      Timeout: 5
+      Timeout: 30
+      MemorySize: 512
       Policies:
-        - SNSPublishMessagePolicy:
-            TopicName: !GetAtt ContactUsSNSTopic.TopicName
+        - Statement:
+            - Effect: Allow
+              Action:
+                - ses:SendEmail
+              Resource: !Sub arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/*
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:GetObject
+                - s3:DeleteObject
+              Resource: !Sub ${ContactUsAttachmentBucket.Arn}/pending/*
       Events:
         PostEvent:
           Type: Api
@@ -84,11 +148,19 @@ Resources:
             RestApiId: !Ref ContactUsFunctionApi
             Path: /
             Method: post
+        CompleteEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ContactUsFunctionApi
+            Path: /complete
+            Method: post
       Environment:
         Variables:
           ReCaptchaSecret: !Ref ReCaptchaServerSecret
-          ContactUsSNSTopic: !Ref ContactUsSNSTopic
           Subject: !Ref Subject
+          ToEmailAddress: !Ref ToEmailAddress
+          FromEmailAddress: !Sub no-reply@${DomainName}
+          AttachmentBucket: !Ref ContactUsAttachmentBucket
   CloudFrontS3IndexHtml:
     Type: AWS::Serverless::Function
     Condition: IsUsEast1

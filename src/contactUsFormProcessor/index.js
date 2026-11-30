@@ -1,6 +1,24 @@
 import https from 'node:https';
 import querystring from 'node:querystring';
-import { SNSClient, PublishCommand } from "@aws-sdk/client-sns";
+import { randomUUID } from 'node:crypto';
+import { SESv2Client, SendEmailCommand } from '@aws-sdk/client-sesv2';
+import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectsCommand } from '@aws-sdk/client-s3';
+import { createPresignedPost } from '@aws-sdk/s3-presigned-post';
+
+export const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+const UPLOAD_URL_EXPIRES_SECONDS = 300;
+const PENDING_PREFIX = 'pending/';
+
+// Keyed by lowercase file extension; the extension determines the accepted content type.
+const ALLOWED_TYPES = {
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    pdf: 'application/pdf',
+    heic: 'image/heic',
+    tif: 'image/tiff',
+    tiff: 'image/tiff'
+};
+const HEIC_BRANDS = ['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs'];
 
 const corsHeaders = {
     "Access-Control-Allow-Methods": "DELETE,GET,HEAD,OPTIONS,PATCH,POST,PUT",
@@ -9,12 +27,22 @@ const corsHeaders = {
     "Access-Control-Allow-Credentials": "true"
 };
 
+const sesClient = new SESv2Client({});
+const s3Client = new S3Client({});
+
 function response(statusCode, body) {
     return {
         statusCode,
         headers: corsHeaders,
         body: JSON.stringify(body)
     };
+}
+
+class ClientError extends Error {
+    constructor(statusCode, message) {
+        super(message);
+        this.statusCode = statusCode;
+    }
 }
 
 function verifyRecaptcha(postData) {
@@ -49,35 +77,197 @@ function verifyRecaptcha(postData) {
     });
 }
 
-export const handler = async(event) => {
-    // Validate the recaptcha
-    const input_data = JSON.parse(event.body);
+function parseBody(event) {
+    if (!event.body) {
+        throw new ClientError(400, 'Missing request body');
+    }
+    const body = event.isBase64Encoded ? Buffer.from(event.body, 'base64').toString('utf8') : event.body;
+    try {
+        return JSON.parse(body);
+    } catch {
+        throw new ClientError(400, 'Request body must be valid JSON');
+    }
+}
+
+export function sanitizeFileName(name) {
+    const cleaned = String(name).replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '');
+    return cleaned.slice(-100) || 'attachment';
+}
+
+export function validateAttachmentRequest(attachment) {
+    if (typeof attachment !== 'object' || attachment === null) {
+        throw new ClientError(400, 'Invalid attachment');
+    }
+    const fileName = sanitizeFileName(attachment.name || '');
+    const extension = fileName.includes('.') ? fileName.split('.').pop().toLowerCase() : '';
+    const contentType = ALLOWED_TYPES[extension];
+    if (!contentType) {
+        throw new ClientError(400, 'Attachment must be a JPEG, PDF, HEIC or TIFF file');
+    }
+    const size = Number(attachment.size);
+    if (!Number.isInteger(size) || size <= 0 || size > MAX_ATTACHMENT_BYTES) {
+        throw new ClientError(400, 'Attachment must be no larger than 5MB');
+    }
+    return { fileName, contentType };
+}
+
+// Verifies the file's magic bytes match the declared content type.
+export function matchesContentType(buffer, contentType) {
+    switch (contentType) {
+        case 'image/jpeg':
+            return buffer.length >= 3 && buffer[0] === 0xFF && buffer[1] === 0xD8 && buffer[2] === 0xFF;
+        case 'application/pdf':
+            return buffer.subarray(0, 5).toString('latin1') === '%PDF-';
+        case 'image/tiff': {
+            const header = buffer.subarray(0, 4).toString('hex');
+            return header === '49492a00' || header === '4d4d002a';
+        }
+        case 'image/heic': {
+            if (buffer.length < 16 || buffer.subarray(4, 8).toString('latin1') !== 'ftyp') {
+                return false;
+            }
+            const boxSize = Math.min(buffer.readUInt32BE(0), buffer.length);
+            // ftyp box: major brand at 8, minor version at 12, compatible brands from 16
+            for (let offset = 8; offset + 4 <= boxSize; offset += offset === 8 ? 8 : 4) {
+                if (HEIC_BRANDS.includes(buffer.subarray(offset, offset + 4).toString('latin1'))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        default:
+            return false;
+    }
+}
+
+export function formatMessage(fields) {
+    return Object.keys(fields).map((key) => `${key}: ${fields[key]}`).join('\n') + '\n';
+}
+
+function replyToAddresses(fields) {
+    const email = typeof fields.email === 'string' ? fields.email.trim() : '';
+    return /^[^\s@<>",;]+@[^\s@<>",;]+\.[^\s@<>",;]+$/.test(email) ? [email] : undefined;
+}
+
+async function sendEmail(fields, attachment) {
+    const simple = {
+        Subject: { Data: process.env.Subject, Charset: 'UTF-8' },
+        Body: { Text: { Data: formatMessage(fields), Charset: 'UTF-8' } }
+    };
+    if (attachment) {
+        simple.Attachments = [{
+            RawContent: attachment.content,
+            FileName: attachment.fileName,
+            ContentType: attachment.contentType,
+            ContentDisposition: 'ATTACHMENT',
+            ContentTransferEncoding: 'BASE64'
+        }];
+    }
+    return sesClient.send(new SendEmailCommand({
+        FromEmailAddress: process.env.FromEmailAddress,
+        Destination: { ToAddresses: [process.env.ToEmailAddress] },
+        ReplyToAddresses: replyToAddresses(fields),
+        Content: { Simple: simple }
+    }));
+}
+
+async function handleSubmit(event) {
+    const inputData = parseBody(event);
     const postData = querystring.stringify({
         'secret': process.env.ReCaptchaSecret,
-        'response': input_data['g-recaptcha-response']
+        'response': inputData['g-recaptcha-response']
     });
+    const captchaResponse = await verifyRecaptcha(postData);
+    if (!captchaResponse.success || captchaResponse.score <= 0.5) {
+        return response(500, {message: 'Invalid recaptcha or low trust score'});
+    }
 
+    const { attachment, ...fields } = inputData;
+    delete fields['g-recaptcha-response'];
+
+    if (attachment === undefined || attachment === null) {
+        const sesResponse = await sendEmail(fields);
+        return response(200, { MessageId: sesResponse.MessageId });
+    }
+
+    const { fileName, contentType } = validateAttachmentRequest(attachment);
+    const submissionId = randomUUID();
+    const prefix = `${PENDING_PREFIX}${submissionId}/`;
+    await s3Client.send(new PutObjectCommand({
+        Bucket: process.env.AttachmentBucket,
+        Key: `${prefix}submission.json`,
+        Body: JSON.stringify({ fields, fileName, contentType }),
+        ContentType: 'application/json'
+    }));
+    const upload = await createPresignedPost(s3Client, {
+        Bucket: process.env.AttachmentBucket,
+        Key: `${prefix}attachment`,
+        Conditions: [
+            ['content-length-range', 1, MAX_ATTACHMENT_BYTES],
+            ['eq', '$Content-Type', contentType]
+        ],
+        Fields: { 'Content-Type': contentType },
+        Expires: UPLOAD_URL_EXPIRES_SECONDS
+    });
+    return response(200, { submissionId, upload });
+}
+
+async function readObject(key) {
     try {
-        const captchaResponse = await verifyRecaptcha(postData);
-        if (!captchaResponse.success || captchaResponse.score <= 0.5) {
-            return response(500, {message: 'Invalid recaptcha or low trust score'});
+        const result = await s3Client.send(new GetObjectCommand({
+            Bucket: process.env.AttachmentBucket,
+            Key: key
+        }));
+        if (result.ContentLength > MAX_ATTACHMENT_BYTES) {
+            throw new ClientError(400, 'Attachment must be no larger than 5MB');
         }
-
-        delete input_data['g-recaptcha-response'];
-        let message = '';
-        Object.keys(input_data).forEach(function(key) {
-            message += key + ': ';
-            message += input_data[key] + '\n';
-        });
-        const params = {
-            Message: message,
-            Subject: process.env.Subject,
-            TopicArn: process.env.ContactUsSNSTopic
-        };
-        const snsClient = new SNSClient({});
-        const snsResponse = await snsClient.send(new PublishCommand(params));
-        return response(200, snsResponse);
+        return Buffer.from(await result.Body.transformToByteArray());
     } catch (error) {
-        return response(500, {message: error.message});
+        if (error.name === 'NoSuchKey') {
+            return null;
+        }
+        throw error;
+    }
+}
+
+async function handleComplete(event) {
+    const { submissionId } = parseBody(event);
+    if (typeof submissionId !== 'string' ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(submissionId)) {
+        throw new ClientError(400, 'Invalid submissionId');
+    }
+    const prefix = `${PENDING_PREFIX}${submissionId}/`;
+    const submissionData = await readObject(`${prefix}submission.json`);
+    if (!submissionData) {
+        throw new ClientError(404, 'Submission not found or already sent');
+    }
+    const content = await readObject(`${prefix}attachment`);
+    if (!content) {
+        throw new ClientError(400, 'Attachment has not been uploaded');
+    }
+
+    const { fields, fileName, contentType } = JSON.parse(submissionData.toString('utf8'));
+    const deleteAll = () => s3Client.send(new DeleteObjectsCommand({
+        Bucket: process.env.AttachmentBucket,
+        Delete: { Objects: [{ Key: `${prefix}submission.json` }, { Key: `${prefix}attachment` }] }
+    }));
+    if (!matchesContentType(content, contentType)) {
+        await deleteAll();
+        throw new ClientError(400, 'Attachment content does not match its file type');
+    }
+
+    const sesResponse = await sendEmail(fields, { content, fileName, contentType });
+    await deleteAll();
+    return response(200, { MessageId: sesResponse.MessageId });
+}
+
+export const handler = async(event) => {
+    try {
+        if (event.resource === '/complete') {
+            return await handleComplete(event);
+        }
+        return await handleSubmit(event);
+    } catch (error) {
+        return response(error.statusCode || 500, {message: error.message});
     }
 };
