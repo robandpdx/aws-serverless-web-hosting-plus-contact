@@ -82,11 +82,13 @@ Email is sent through SES from `no-reply@<DomainName>`. If the form includes a v
 POST a JSON body with your form fields and `g-recaptcha-response` to `APIUrl`. If there is no attachment, the email is sent right away.
 
 To include one optional attachment (JPEG, PDF, HEIC or TIFF, up to 5MB):
-1. Add `"attachment": {"name": "<file name>", "size": <bytes>}` to the JSON body. The response contains `submissionId` and `upload` (`url` and `fields`).
-1. POST a `multipart/form-data` request to `upload.url` with every entry in `upload.fields`, followed by the file in a `file` field. Uploads are only accepted from `https://<HostName>.<DomainName>`.
-1. POST `{"submissionId": "<id>"}` to `<APIUrl>complete`. The backend checks the file contents and sends the email with the attachment.
+1. Add `"attachment": {"name": "<file name>", "size": <bytes>}` to the JSON body. The response contains `completionToken`, `completionExpiresAt` (an ISO timestamp), and `upload` (`url` and `headers`). Keep the token and URL out of logs.
+1. Upload the raw `File` as the body of a `PUT` to `upload.url` using `upload.headers` (for example, `fetch(upload.url, { method: 'PUT', headers: upload.headers, body: file })`). Do not use `FormData` or set `Content-Length` yourself; the browser provides the signed file size. The URL expires after five minutes and cannot overwrite a successful upload. S3 CORS allows `https://<HostName>.<DomainName>`; the signed URL, not CORS, authorizes the upload.
+1. POST `{"completionToken": "<token>"}` to `<APIUrl>complete`. On `202` with `{"status": "scan_pending"}`, poll every few seconds until the response changes or `completionExpiresAt` is reached (15 minutes after the initial submission). `200` means SES accepted the email. If malware is detected, the email still sends without the file and includes a note explaining why. Other unsuccessful scan results return `422` without sending an email. `409` means delivery was already claimed. The backend makes at most one SES send attempt for a submission.
 
-Uploads that are never completed are deleted after 1 day.
+The stack enables [Malware Protection for S3 independently](https://docs.aws.amazon.com/guardduty/latest/ug/gdu-malware-protection-s3.html) for the attachment prefix only. It does not enable a GuardDuty detector or foundational data-source analysis (including CloudTrail and VPC Flow Logs). [S3 scanning and tagging charges](https://docs.aws.amazon.com/guardduty/latest/ug/pricing-malware-protection-for-s3-guardduty.html) may still apply. The backend sends only attachments marked `NO_THREATS_FOUND`; pending submission records and attachments are eligible for S3 lifecycle expiration after one day.
+
+When upgrading from presigned POST uploads, update the website's attachment client alongside the stack. In-flight submissions from the old API cannot be completed after the upgrade. Text-only submissions are unchanged.
 
 ## Deleting the stack
 When you delete the stack it will probably fail to delete. Don't worry. You need to do two things after the stack fails to delete:

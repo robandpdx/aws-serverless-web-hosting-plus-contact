@@ -85,11 +85,12 @@ Resources:
       CorsConfiguration:
         CorsRules:
           - AllowedMethods:
-              - POST
+              - PUT
             AllowedOrigins:
               - !Sub https://${HostName}.${DomainName}
             AllowedHeaders:
-              - '*'
+              - Content-Type
+              - If-None-Match
             MaxAge: 3000
       LifecycleConfiguration:
         Rules:
@@ -99,6 +100,10 @@ Resources:
             ExpirationInDays: 1
             AbortIncompleteMultipartUpload:
               DaysAfterInitiation: 1
+          - Id: ExpireScannedAttachments
+            Status: Enabled
+            Prefix: attachments/
+            ExpirationInDays: 1
   ContactUsAttachmentBucketPolicy:
     Type: AWS::S3::BucketPolicy
     Properties:
@@ -114,6 +119,89 @@ Resources:
             Condition:
               Bool:
                 AWS:SecureTransport: false
+          - Sid: RequireWriteOnce
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource:
+              - !Sub ${ContactUsAttachmentBucket.Arn}/attachments/*
+              - !Sub ${ContactUsAttachmentBucket.Arn}/pending/*/claimed
+            Condition:
+              StringNotEquals:
+                s3:if-none-match: '*'
+          - Sid: ProtectMalwareScanTag
+            Effect: Deny
+            Principal: '*'
+            Action:
+              - s3:PutObjectTagging
+              - s3:PutObjectVersionTagging
+            Resource: !Sub ${ContactUsAttachmentBucket.Arn}/attachments/*
+            Condition:
+              ArnNotEquals:
+                aws:PrincipalArn: !GetAtt ContactUsAttachmentScannerRole.Arn
+              ForAnyValue:StringEquals:
+                s3:RequestObjectTagKeys: GuardDutyMalwareScanStatus
+  ContactUsAttachmentScannerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: malware-protection-plan.guardduty.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ScanContactUsAttachments
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - events:PutRule
+                  - events:DeleteRule
+                  - events:PutTargets
+                  - events:RemoveTargets
+                Resource: !Sub arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/DO-NOT-DELETE-AmazonGuardDutyMalwareProtectionS3*
+                Condition:
+                  StringEquals:
+                    events:ManagedBy: malware-protection-plan.guardduty.amazonaws.com
+              - Effect: Allow
+                Action:
+                  - events:DescribeRule
+                  - events:ListTargetsByRule
+                Resource: !Sub arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/DO-NOT-DELETE-AmazonGuardDutyMalwareProtectionS3*
+              - Effect: Allow
+                Action:
+                  - s3:GetBucketNotification
+                  - s3:PutBucketNotification
+                  - s3:ListBucket
+                Resource: !GetAtt ContactUsAttachmentBucket.Arn
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub ${ContactUsAttachmentBucket.Arn}/malware-protection-resource-validation-object
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:GetObjectTagging
+                  - s3:PutObjectTagging
+                  - s3:GetObjectVersionTagging
+                  - s3:PutObjectVersionTagging
+                Resource: !Sub ${ContactUsAttachmentBucket.Arn}/attachments/*
+  ContactUsAttachmentMalwareProtection:
+    Type: AWS::GuardDuty::MalwareProtectionPlan
+    DependsOn: ContactUsAttachmentBucketPolicy
+    Properties:
+      Actions:
+        Tagging:
+          Status: ENABLED
+      ProtectedResource:
+        S3Bucket:
+          BucketName: !Ref ContactUsAttachmentBucket
+          ObjectPrefixes:
+            - attachments/
+      Role: !GetAtt ContactUsAttachmentScannerRole.Arn
   ContactUsFunctionApi:
     Type: AWS::Serverless::Api
     Properties:
@@ -121,6 +209,7 @@ Resources:
       Cors: "'*'"
   ContactUsFunction:
     Type: AWS::Serverless::Function
+    DependsOn: ContactUsAttachmentMalwareProtection
     Properties:
       FunctionName: !Sub ${AWS::StackName}-contactUsFormProcessor
       Description: Contact us form processor
@@ -138,9 +227,25 @@ Resources:
             - Effect: Allow
               Action:
                 - s3:PutObject
-                - s3:GetObject
-                - s3:DeleteObject
-              Resource: !Sub ${ContactUsAttachmentBucket.Arn}/pending/*
+              Resource:
+                - !Sub ${ContactUsAttachmentBucket.Arn}/pending/*/submission.json
+                - !Sub ${ContactUsAttachmentBucket.Arn}/pending/*/claimed
+                - !Sub ${ContactUsAttachmentBucket.Arn}/attachments/*
+            - Effect: Allow
+              Action: s3:ListBucket
+              Resource: !GetAtt ContactUsAttachmentBucket.Arn
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub ${ContactUsAttachmentBucket.Arn}/pending/*/submission.json
+            - Effect: Allow
+              Action: s3:GetObjectTagging
+              Resource: !Sub ${ContactUsAttachmentBucket.Arn}/attachments/*
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub ${ContactUsAttachmentBucket.Arn}/attachments/*
+              Condition:
+                StringEquals:
+                  s3:ExistingObjectTag/GuardDutyMalwareScanStatus: NO_THREATS_FOUND
       Events:
         PostEvent:
           Type: Api

@@ -1,13 +1,14 @@
 import https from 'node:https';
 import querystring from 'node:querystring';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { SESv2Client, SendEmailCommand } from '@aws-sdk/client-sesv2';
-import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectsCommand } from '@aws-sdk/client-s3';
-import { createPresignedPost } from '@aws-sdk/s3-presigned-post';
+import { S3Client, PutObjectCommand, GetObjectCommand, GetObjectTaggingCommand } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 export const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
 const UPLOAD_URL_EXPIRES_SECONDS = 300;
-const PENDING_PREFIX = 'pending/';
+const COMPLETION_WINDOW_MS = 15 * 60 * 1000;
+const SCAN_STATUS_TAG = 'GuardDutyMalwareScanStatus';
 
 // Keyed by lowercase file extension; the extension determines the accepted content type.
 const ALLOWED_TYPES = {
@@ -24,11 +25,13 @@ const corsHeaders = {
     "Access-Control-Allow-Methods": "DELETE,GET,HEAD,OPTIONS,PATCH,POST,PUT",
     "Access-Control-Allow-Headers": "Content-Type,Authorization,X-Amz-Date,X-Api-Key,X-Amz-Security-Token",
     "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Credentials": "true"
+    "Access-Control-Allow-Credentials": "true",
+    "Cache-Control": "no-store"
 };
 
 const sesClient = new SESv2Client({});
-const s3Client = new S3Client({});
+const completionSesClient = new SESv2Client({ maxAttempts: 1 });
+const s3Client = new S3Client({ requestChecksumCalculation: 'WHEN_REQUIRED' });
 
 function response(statusCode, body) {
     return {
@@ -108,7 +111,7 @@ export function validateAttachmentRequest(attachment) {
     if (!Number.isInteger(size) || size <= 0 || size > MAX_ATTACHMENT_BYTES) {
         throw new ClientError(400, 'Attachment must be no larger than 5MB');
     }
-    return { fileName, contentType };
+    return { fileName, contentType, size };
 }
 
 // Verifies the file's magic bytes match the declared content type.
@@ -149,10 +152,14 @@ function replyToAddresses(fields) {
     return /^[^\s@<>",;]+@[^\s@<>",;]+\.[^\s@<>",;]+$/.test(email) ? [email] : undefined;
 }
 
-async function sendEmail(fields, attachment) {
+async function sendEmail(fields, { attachment, malwareDetected = false } = {}) {
+    const message = formatMessage(fields);
+    const text = malwareDetected
+        ? `${message}\nNote: The attachment was excluded due to malware detection.\n`
+        : message;
     const simple = {
         Subject: { Data: process.env.Subject, Charset: 'UTF-8' },
-        Body: { Text: { Data: formatMessage(fields), Charset: 'UTF-8' } }
+        Body: { Text: { Data: text, Charset: 'UTF-8' } }
     };
     if (attachment) {
         simple.Attachments = [{
@@ -163,12 +170,22 @@ async function sendEmail(fields, attachment) {
             ContentTransferEncoding: 'BASE64'
         }];
     }
-    return sesClient.send(new SendEmailCommand({
+    const client = attachment || malwareDetected ? completionSesClient : sesClient;
+    return client.send(new SendEmailCommand({
         FromEmailAddress: process.env.FromEmailAddress,
         Destination: { ToAddresses: [process.env.ToEmailAddress] },
         ReplyToAddresses: replyToAddresses(fields),
         Content: { Simple: simple }
     }));
+}
+
+function attachmentKeys(completionToken) {
+    const id = createHash('sha256').update(completionToken).digest('hex');
+    return {
+        submission: `pending/${id}/submission.json`,
+        claim: `pending/${id}/claimed`,
+        attachment: `attachments/${id}`
+    };
 }
 
 async function handleSubmit(event) {
@@ -190,34 +207,38 @@ async function handleSubmit(event) {
         return response(200, { MessageId: sesResponse.MessageId });
     }
 
-    const { fileName, contentType } = validateAttachmentRequest(attachment);
-    const submissionId = randomUUID();
-    const prefix = `${PENDING_PREFIX}${submissionId}/`;
+    const { fileName, contentType, size } = validateAttachmentRequest(attachment);
+    const completionToken = randomBytes(32).toString('base64url');
+    const keys = attachmentKeys(completionToken);
+    const bucket = process.env.AttachmentBucket;
+    const expiresAt = Date.now() + COMPLETION_WINDOW_MS;
+    const url = await getSignedUrl(s3Client, new PutObjectCommand({
+        Bucket: bucket,
+        Key: keys.attachment,
+        ContentLength: size,
+        ContentType: contentType,
+        IfNoneMatch: '*'
+    }), {
+        expiresIn: UPLOAD_URL_EXPIRES_SECONDS,
+        signableHeaders: new Set(['content-length', 'content-type', 'if-none-match'])
+    });
     await s3Client.send(new PutObjectCommand({
-        Bucket: process.env.AttachmentBucket,
-        Key: `${prefix}submission.json`,
-        Body: JSON.stringify({ fields, fileName, contentType }),
+        Bucket: bucket,
+        Key: keys.submission,
+        IfNoneMatch: '*',
+        Body: JSON.stringify({ fields, fileName, contentType, size, expiresAt }),
         ContentType: 'application/json'
     }));
-    const upload = await createPresignedPost(s3Client, {
-        Bucket: process.env.AttachmentBucket,
-        Key: `${prefix}attachment`,
-        Conditions: [
-            ['content-length-range', 1, MAX_ATTACHMENT_BYTES],
-            ['eq', '$Content-Type', contentType]
-        ],
-        Fields: { 'Content-Type': contentType },
-        Expires: UPLOAD_URL_EXPIRES_SECONDS
+    return response(200, {
+        completionToken,
+        completionExpiresAt: new Date(expiresAt).toISOString(),
+        upload: { url, headers: { 'Content-Type': contentType, 'If-None-Match': '*' } }
     });
-    return response(200, { submissionId, upload });
 }
 
-async function readObject(key) {
+async function readObject(bucket, key) {
     try {
-        const result = await s3Client.send(new GetObjectCommand({
-            Bucket: process.env.AttachmentBucket,
-            Key: key
-        }));
+        const result = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
         if (result.ContentLength > MAX_ATTACHMENT_BYTES) {
             throw new ClientError(400, 'Attachment must be no larger than 5MB');
         }
@@ -230,34 +251,73 @@ async function readObject(key) {
     }
 }
 
+async function readScanStatus(bucket, key) {
+    try {
+        const { TagSet } = await s3Client.send(new GetObjectTaggingCommand({ Bucket: bucket, Key: key }));
+        return TagSet?.find(({ Key }) => Key === SCAN_STATUS_TAG)?.Value;
+    } catch (error) {
+        if (error.name === 'NoSuchKey') {
+            throw new ClientError(400, 'Attachment has not been uploaded');
+        }
+        throw error;
+    }
+}
+
+async function claimCompletion(bucket, key) {
+    try {
+        await s3Client.send(new PutObjectCommand({ Bucket: bucket, Key: key, IfNoneMatch: '*' }));
+    } catch (error) {
+        if (error.name === 'PreconditionFailed' || error.name === 'ConditionalRequestConflict') {
+            throw new ClientError(409, 'Submission has already been claimed for delivery');
+        }
+        throw error;
+    }
+}
+
 async function handleComplete(event) {
-    const { submissionId } = parseBody(event);
-    if (typeof submissionId !== 'string' ||
-        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(submissionId)) {
-        throw new ClientError(400, 'Invalid submissionId');
+    const completionToken = parseBody(event)?.completionToken;
+    if (typeof completionToken !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(completionToken)) {
+        throw new ClientError(400, 'Invalid completion token');
     }
-    const prefix = `${PENDING_PREFIX}${submissionId}/`;
-    const submissionData = await readObject(`${prefix}submission.json`);
+
+    const keys = attachmentKeys(completionToken);
+    const bucket = process.env.AttachmentBucket;
+    const submissionData = await readObject(bucket, keys.submission);
     if (!submissionData) {
-        throw new ClientError(404, 'Submission not found or already sent');
-    }
-    const content = await readObject(`${prefix}attachment`);
-    if (!content) {
-        throw new ClientError(400, 'Attachment has not been uploaded');
+        throw new ClientError(404, 'Submission not found');
     }
 
-    const { fields, fileName, contentType } = JSON.parse(submissionData.toString('utf8'));
-    const deleteAll = () => s3Client.send(new DeleteObjectsCommand({
-        Bucket: process.env.AttachmentBucket,
-        Delete: { Objects: [{ Key: `${prefix}submission.json` }, { Key: `${prefix}attachment` }] }
-    }));
-    if (!matchesContentType(content, contentType)) {
-        await deleteAll();
-        throw new ClientError(400, 'Attachment content does not match its file type');
+    const { fields, fileName, contentType, size, expiresAt } = JSON.parse(submissionData.toString('utf8'));
+    if (!Number.isFinite(expiresAt) || Date.now() >= expiresAt) {
+        throw new ClientError(410, 'Submission has expired');
+    }
+    const scanStatus = await readScanStatus(bucket, keys.attachment);
+    if (scanStatus === undefined) {
+        return response(202, { status: 'scan_pending' });
+    }
+    const malwareDetected = scanStatus === 'THREATS_FOUND';
+    if (!malwareDetected && scanStatus !== 'NO_THREATS_FOUND') {
+        throw new ClientError(422, 'Attachment did not pass malware scanning');
     }
 
-    const sesResponse = await sendEmail(fields, { content, fileName, contentType });
-    await deleteAll();
+    let attachment;
+    if (!malwareDetected) {
+        const content = await readObject(bucket, keys.attachment);
+        if (!content) {
+            throw new ClientError(400, 'Attachment has not been uploaded');
+        }
+        if (content.length !== size) {
+            throw new ClientError(400, 'Attachment size does not match the submission');
+        }
+        if (!matchesContentType(content, contentType)) {
+            throw new ClientError(400, 'Attachment content does not match its file type');
+        }
+        attachment = { content, fileName, contentType };
+    }
+
+    // Keep the claim even if SES fails: a timed-out send may already have succeeded.
+    await claimCompletion(bucket, keys.claim);
+    const sesResponse = await sendEmail(fields, { attachment, malwareDetected });
     return response(200, { MessageId: sesResponse.MessageId });
 }
 
@@ -268,6 +328,10 @@ export const handler = async(event) => {
         }
         return await handleSubmit(event);
     } catch (error) {
-        return response(error.statusCode || 500, {message: error.message});
+        if (error instanceof ClientError) {
+            return response(error.statusCode, { message: error.message });
+        }
+        console.error('Contact form request failed', { name: error.name, requestId: error.$metadata?.requestId });
+        return response(500, { message: 'Contact form request failed' });
     }
 };
