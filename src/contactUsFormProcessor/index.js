@@ -190,6 +190,9 @@ function attachmentKeys(completionToken) {
 
 async function handleSubmit(event) {
     const inputData = parseBody(event);
+    if (inputData.attachment != null && process.env.AttachmentsEnabled !== 'Yes') {
+        throw new ClientError(400, 'Attachments are disabled');
+    }
     const postData = querystring.stringify({
         'secret': process.env.ReCaptchaSecret,
         'response': inputData['g-recaptcha-response']
@@ -324,6 +327,9 @@ async function handleComplete(event) {
 export const handler = async(event) => {
     try {
         if (event.resource === '/complete') {
+            if (process.env.AttachmentsEnabled !== 'Yes') {
+                throw new ClientError(404, 'Not found');
+            }
             return await handleComplete(event);
         }
         return await handleSubmit(event);

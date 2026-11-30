@@ -36,12 +36,22 @@ Parameters:
       - 'Yes'
       - 'No'
     Default: 'Yes'
+  EnableAttachments:
+    Type: String
+    Description: Enable attachment uploads and GuardDuty malware scanning
+    AllowedValues:
+      - 'Yes'
+      - 'No'
+    Default: 'No'
 Conditions:
   IsUsEast1: !Equals 
     - !Ref AWS::Region
     - us-east-1
   IsDomainApexRedirect: !Equals
     - !Ref DomainApexRedirect
+    - 'Yes'
+  AttachmentsEnabled: !Equals
+    - !Ref EnableAttachments
     - 'Yes'
 Resources:
   ContactUsEmailIdentity:
@@ -72,6 +82,7 @@ Resources:
             - !GetAtt ContactUsEmailIdentity.DkimDNSTokenValue3
   ContactUsAttachmentBucket:
     Type: AWS::S3::Bucket
+    Condition: AttachmentsEnabled
     Properties:
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
@@ -106,6 +117,7 @@ Resources:
             ExpirationInDays: 1
   ContactUsAttachmentBucketPolicy:
     Type: AWS::S3::BucketPolicy
+    Condition: AttachmentsEnabled
     Properties:
       Bucket: !Ref ContactUsAttachmentBucket
       PolicyDocument:
@@ -143,6 +155,7 @@ Resources:
                 s3:RequestObjectTagKeys: GuardDutyMalwareScanStatus
   ContactUsAttachmentScannerRole:
     Type: AWS::IAM::Role
+    Condition: AttachmentsEnabled
     Properties:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
@@ -191,6 +204,7 @@ Resources:
                 Resource: !Sub ${ContactUsAttachmentBucket.Arn}/attachments/*
   ContactUsAttachmentMalwareProtection:
     Type: AWS::GuardDuty::MalwareProtectionPlan
+    Condition: AttachmentsEnabled
     DependsOn: ContactUsAttachmentBucketPolicy
     Properties:
       Actions:
@@ -209,7 +223,6 @@ Resources:
       Cors: "'*'"
   ContactUsFunction:
     Type: AWS::Serverless::Function
-    DependsOn: ContactUsAttachmentMalwareProtection
     Properties:
       FunctionName: !Sub ${AWS::StackName}-contactUsFormProcessor
       Description: Contact us form processor
@@ -224,28 +237,6 @@ Resources:
               Action:
                 - ses:SendEmail
               Resource: !Sub arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/*
-            - Effect: Allow
-              Action:
-                - s3:PutObject
-              Resource:
-                - !Sub ${ContactUsAttachmentBucket.Arn}/pending/*/submission.json
-                - !Sub ${ContactUsAttachmentBucket.Arn}/pending/*/claimed
-                - !Sub ${ContactUsAttachmentBucket.Arn}/attachments/*
-            - Effect: Allow
-              Action: s3:ListBucket
-              Resource: !GetAtt ContactUsAttachmentBucket.Arn
-            - Effect: Allow
-              Action: s3:GetObject
-              Resource: !Sub ${ContactUsAttachmentBucket.Arn}/pending/*/submission.json
-            - Effect: Allow
-              Action: s3:GetObjectTagging
-              Resource: !Sub ${ContactUsAttachmentBucket.Arn}/attachments/*
-            - Effect: Allow
-              Action: s3:GetObject
-              Resource: !Sub ${ContactUsAttachmentBucket.Arn}/attachments/*
-              Condition:
-                StringEquals:
-                  s3:ExistingObjectTag/GuardDutyMalwareScanStatus: NO_THREATS_FOUND
       Events:
         PostEvent:
           Type: Api
@@ -253,6 +244,35 @@ Resources:
             RestApiId: !Ref ContactUsFunctionApi
             Path: /
             Method: post
+      Environment:
+        Variables:
+          ReCaptchaSecret: !Ref ReCaptchaServerSecret
+          Subject: !Ref Subject
+          ToEmailAddress: !Ref ToEmailAddress
+          FromEmailAddress: !Sub no-reply@${DomainName}
+          AttachmentsEnabled: !Ref EnableAttachments
+          AttachmentBucket: !If
+            - AttachmentsEnabled
+            - !Ref ContactUsAttachmentBucket
+            - !Ref AWS::NoValue
+  ContactUsCompleteFunction:
+    Type: AWS::Serverless::Function
+    Condition: AttachmentsEnabled
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-contactUsCompleteProcessor
+      Description: Contact form attachment completion processor
+      Handler: index.handler
+      CodeUri: src/contactUsFormProcessor
+      Runtime: nodejs24.x
+      Timeout: 30
+      MemorySize: 512
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - ses:SendEmail
+              Resource: !Sub arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/*
+      Events:
         CompleteEvent:
           Type: Api
           Properties:
@@ -265,7 +285,51 @@ Resources:
           Subject: !Ref Subject
           ToEmailAddress: !Ref ToEmailAddress
           FromEmailAddress: !Sub no-reply@${DomainName}
+          AttachmentsEnabled: !Ref EnableAttachments
           AttachmentBucket: !Ref ContactUsAttachmentBucket
+  ContactUsFunctionAttachmentPolicy:
+    Type: AWS::IAM::Policy
+    Condition: AttachmentsEnabled
+    Properties:
+      PolicyName: ContactUsFunctionAttachmentAccess
+      Roles:
+        - !Ref ContactUsFunctionRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: s3:PutObject
+            Resource:
+              - !Sub ${ContactUsAttachmentBucket.Arn}/pending/*/submission.json
+              - !Sub ${ContactUsAttachmentBucket.Arn}/attachments/*
+  ContactUsCompleteFunctionAttachmentPolicy:
+    Type: AWS::IAM::Policy
+    Condition: AttachmentsEnabled
+    Properties:
+      PolicyName: ContactUsCompleteFunctionAttachmentAccess
+      Roles:
+        - !Ref ContactUsCompleteFunctionRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: s3:PutObject
+            Resource: !Sub ${ContactUsAttachmentBucket.Arn}/pending/*/claimed
+          - Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt ContactUsAttachmentBucket.Arn
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub ${ContactUsAttachmentBucket.Arn}/pending/*/submission.json
+          - Effect: Allow
+            Action: s3:GetObjectTagging
+            Resource: !Sub ${ContactUsAttachmentBucket.Arn}/attachments/*
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub ${ContactUsAttachmentBucket.Arn}/attachments/*
+            Condition:
+              StringEquals:
+                s3:ExistingObjectTag/GuardDutyMalwareScanStatus: NO_THREATS_FOUND
   CloudFrontS3IndexHtml:
     Type: AWS::Serverless::Function
     Condition: IsUsEast1

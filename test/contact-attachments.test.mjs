@@ -16,6 +16,7 @@ delete process.env.AWS_SESSION_TOKEN;
 delete process.env.AWS_PROFILE;
 process.env.AWS_REGION = 'us-east-1';
 process.env.AttachmentBucket = 'contact-attachment-tests';
+process.env.AttachmentsEnabled = 'Yes';
 
 const pdf = Buffer.from('%PDF-1.7\n');
 const completionToken = 'a'.repeat(43);
@@ -78,6 +79,26 @@ test('text-only submission still sends immediately without S3', async (t) => {
     assert.deepEqual(JSON.parse(result.body), { MessageId: 'message' });
     assert.equal(send.mock.calls[0].arguments[0].input.Content.Simple.Attachments, undefined);
     assert.equal(s3.mock.callCount(), 0);
+});
+
+test('disabled attachments reject attachment and completion requests without AWS calls', async (t) => {
+    process.env.AttachmentsEnabled = 'No';
+    t.after(() => {
+        process.env.AttachmentsEnabled = 'Yes';
+    });
+    acceptCaptcha(t);
+    const s3 = t.mock.method(S3Client.prototype, 'send', async () => assert.fail('Unexpected S3 call'));
+    const ses = t.mock.method(SESv2Client.prototype, 'send', async () => assert.fail('Unexpected SES call'));
+
+    const submission = await submit({ attachment: { name: 'file.pdf', size: pdf.length } });
+    assert.equal(submission.statusCode, 400);
+    assert.deepEqual(JSON.parse(submission.body), { message: 'Attachments are disabled' });
+
+    const completion = await complete();
+    assert.equal(completion.statusCode, 404);
+    assert.deepEqual(JSON.parse(completion.body), { message: 'Not found' });
+    assert.equal(s3.mock.callCount(), 0);
+    assert.equal(ses.mock.callCount(), 0);
 });
 
 function s3ForCompletion(t, { scanStatus, expiresAt = Date.now() + 60_000, content = pdf } = {}) {
