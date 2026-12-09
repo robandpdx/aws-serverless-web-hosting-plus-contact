@@ -1,9 +1,10 @@
 {
-	"name": "Python 3.13 Node.js 24 aws sam-cli",
+	"name": "Python 3.13 Node.js 26 aws sam-cli",
 	"image": "mcr.microsoft.com/devcontainers/python:1-3.13-bookworm",
 	"features": {
 		"ghcr.io/devcontainers/features/node:2": {
-			"version": "24"
+			"version": "26",
+			"pnpmVersion": "${localEnv:DEVCONTAINER_PNPM_VERSION:latest}"
 		},
 		"ghcr.io/devcontainers/features/aws-cli:1": {},
 		"ghcr.io/customink/codespaces-features/sam-cli:1": {}
