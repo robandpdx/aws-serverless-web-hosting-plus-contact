@@ -228,7 +228,7 @@ Resources:
       Description: Contact us form processor
       Handler: index.handler
       CodeUri: src/contactUsFormProcessor
-      Runtime: nodejs24.x
+      Runtime: nodejs26.x
       Timeout: 30
       MemorySize: 512
       Policies:
@@ -263,7 +263,7 @@ Resources:
       Description: Contact form attachment completion processor
       Handler: index.handler
       CodeUri: src/contactUsFormProcessor
-      Runtime: nodejs24.x
+      Runtime: nodejs26.x
       Timeout: 30
       MemorySize: 512
       Policies:
@@ -338,7 +338,7 @@ Resources:
       Description: CloudFront S3 index.html edge lambda
       Handler: index.handler
       CodeUri: src/cloudFrontS3IndexHtml
-      Runtime: nodejs24.x
+      Runtime: nodejs26.x
       Timeout: 5
       AutoPublishAlias: riznob
       AssumeRolePolicyDocument:
